@@ -16,6 +16,7 @@ use crate::{
     flip_lr_node::FlipLRNode,
     fsm_node::FsmNode,
     graph_node::GraphNode,
+    look_at_node::LookAtNode,
     loop_node::LoopNode,
     padding::PaddingNode,
     ragdoll::const_ragdoll_config::ConstRagdollConfig,
@@ -40,6 +41,7 @@ pub mod f32;
 pub mod flip_lr_node;
 pub mod fsm_node;
 pub mod graph_node;
+pub mod look_at_node;
 pub mod loop_node;
 pub mod padding;
 pub mod quat;
@@ -73,6 +75,7 @@ impl BuiltinNodesPlugin {
             .register_type::<LoopNode>()
             .register_type::<PaddingNode>()
             .register_type::<RotationNode>()
+            .register_type::<LookAtNode>()
             .register_type::<SpeedNode>()
             .register_type::<FsmNode>()
             .register_type::<TwoBoneIKNode>()
