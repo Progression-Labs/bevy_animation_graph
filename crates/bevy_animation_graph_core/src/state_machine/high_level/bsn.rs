@@ -16,7 +16,7 @@
 //! ```
 
 use bevy::{
-    asset::{AssetLoader, AssetServer, Handle, LoadContext, io::Reader},
+    asset::{AssetLoader, Handle, LoadContext, io::Reader},
     ecs::{
         component::Component,
         entity::Entity,
@@ -173,17 +173,20 @@ pub fn fsm_from_world(world: &World, root: Entity) -> Result<StateMachine, Strin
 }
 
 /// Loads `.fsm.bsn` files as [`StateMachine`]s.
+///
+/// It keeps the app's type registry but never its [`AssetServer`](bevy::asset::AssetServer): the server
+/// holds its loaders, so a loader holding the server is a cycle, and every app dropped left its
+/// server, its loaders, its type registry and its asset channels behind (about 1.5 MiB an app,
+/// aurora's renderer_drop test). Each load takes the server from its load context instead.
 #[derive(TypePath)]
 pub struct FsmBsnLoader {
     registry: TypeRegistryArc,
-    server: AssetServer,
 }
 
 impl FromWorld for FsmBsnLoader {
     fn from_world(world: &mut World) -> Self {
         Self {
             registry: world.resource::<AppTypeRegistry>().0.clone(),
-            server: world.resource::<AssetServer>().clone(),
         }
     }
 }
@@ -204,9 +207,10 @@ impl AssetLoader for FsmBsnLoader {
         let path = load_context.path().to_string();
         let text = std::str::from_utf8(&bytes)
             .map_err(|e| AssetLoaderError::Bsn(format!("{path}: {e}")))?;
+        let server = load_context.asset_server().clone();
         let mut handles =
             |type_id, asset_path| load_context.load_builder().load_erased(type_id, asset_path);
-        let (world, root) = spawn_document(text, &path, &self.registry, &self.server, &mut handles)
+        let (world, root) = spawn_document(text, &path, &self.registry, &server, &mut handles)
             .map_err(|e| AssetLoaderError::Bsn(format!("{path}: {e}")))?;
         fsm_from_world(&world, root).map_err(|e| AssetLoaderError::Bsn(format!("{path}: {e}")))
     }
