@@ -23,7 +23,10 @@ use serde::{Deserialize, Serialize};
 /// names the joints instead (`mid_path`, `root_path`), for rigs with pivot bones between them
 /// (WoW's `_p` bones); the bones in between ride along. The optional pins:
 /// `target_rotation` sets the end bone's character-space rotation, `pole_target` is a point
-/// the middle joint bends toward, and `weight` blends the result over the input pose.
+/// the middle joint bends toward, and `weight` blends the result over the input pose. With
+/// `carry` the bone the chain hangs from (a collarbone) goes along with a reach the chain is short
+/// of: it swings the chain's root toward the target, only as far as the reach needs and no more
+/// than the pin says (rad).
 #[derive(Component, Reflect, Clone, Debug, Default, Serialize, Deserialize)]
 #[reflect(Component, Default, NodeLike)]
 #[type_path = "bevy_animation_graph::builtin_nodes"]
@@ -36,6 +39,8 @@ pub struct TwoBoneIKNode {
     pub pole_target: bool,
     #[serde(default)]
     pub weight: bool,
+    #[serde(default)]
+    pub carry: bool,
 }
 
 impl TwoBoneIKNode {
@@ -49,6 +54,7 @@ impl TwoBoneIKNode {
     pub const TARGETROT: &'static str = "target_rotation";
     pub const POLE: &'static str = "pole_target";
     pub const WEIGHT: &'static str = "weight";
+    pub const CARRY: &'static str = "carry";
 
     pub fn new() -> Self {
         Self::default()
@@ -100,6 +106,10 @@ impl NodeLike for TwoBoneIKNode {
             .pole_target
             .then(|| ctx.data_back(Self::POLE).and_then(|p| p.into_vec3()).ok())
             .flatten();
+        let carry = match self.carry {
+            true => ctx.data_back(Self::CARRY).and_then(|c| c.as_f32()).unwrap_or(0.0),
+            false => 0.0,
+        };
         let Some(skeleton) = ctx
             .graph_context
             .resources
@@ -121,6 +131,7 @@ impl NodeLike for TwoBoneIKNode {
                     rotation: target_rot,
                     pole,
                     weight: weight.min(1.0),
+                    carry,
                 },
             );
             ctx.graph_context.use_debug_gizmos(|mut gizmos| {
@@ -150,6 +161,9 @@ impl NodeLike for TwoBoneIKNode {
         if self.weight {
             ctx.add_input_data(Self::WEIGHT, DataSpec::F32);
         }
+        if self.carry {
+            ctx.add_input_data(Self::CARRY, DataSpec::F32);
+        }
         ctx.add_input_data(Self::IN_POSE, DataSpec::Pose)
             .add_input_time(Self::IN_TIME);
         ctx.add_output_data(Self::OUT_POSE, DataSpec::Pose)
@@ -168,6 +182,8 @@ struct Goal {
     rotation: Option<Quat>,
     pole: Option<Vec3>,
     weight: f32,
+    /// How far the bone the root hangs from may swing for it (rad).
+    carry: f32,
 }
 
 /// Solves in character space and writes back local rotations. Every bone between root and mid
@@ -188,6 +204,34 @@ fn solve(
         return;
     };
     let char_of = |pose: &Pose, bone| space.character_transform_of_bone(pose, skeleton, bone);
+    let mut turn = |pose: &mut Pose, bone: BoneId, old: Quat, solved: Quat| {
+        if !pose.paths.contains_key(&bone) {
+            pose.add_bone(BonePose::default(), bone);
+        }
+        let index = pose.paths[&bone];
+        pose.bones[index].rotation = Some(old.slerp(solved, goal.weight).normalize());
+    };
+    if goal.carry > 0.0
+        && let Some(under) = skeleton.parent(&root_parent)
+    {
+        let [joint, c_root, c_mid, c_end] = [root_parent, root, mid, end].map(|b| char_of(pose, b));
+        let long = c_root.translation.distance(c_mid.translation)
+            + c_mid.translation.distance(c_end.translation);
+        let swing = carried(
+            joint.translation,
+            c_root.translation,
+            goal.position,
+            long * EASY,
+            goal.carry,
+        );
+        let under = char_of(pose, under).rotation.inverse();
+        turn(
+            pose,
+            root_parent,
+            under * joint.rotation,
+            under * swing * joint.rotation,
+        );
+    }
     let (c_root, c_mid, c_end) = (char_of(pose, root), char_of(pose, mid), char_of(pose, end));
     let (c_root_parent, c_mid_parent, c_end_parent) = (
         char_of(pose, root_parent),
@@ -214,12 +258,27 @@ fn solve(
         (end, (mid_swing * c_end_parent.rotation).inverse() * new_end, c_end_parent.rotation.inverse() * c_end.rotation),
     ];
     for (bone, solved, old) in locals {
-        if !pose.paths.contains_key(&bone) {
-            pose.add_bone(BonePose::default(), bone);
-        }
-        let index = pose.paths[&bone];
-        pose.bones[index].rotation = Some(old.slerp(solved, goal.weight).normalize());
+        turn(pose, bone, old, solved);
     }
+}
+
+/// How much of its length a chain reaches with before what it hangs from goes along: nobody locks
+/// an elbow first.
+const EASY: f32 = 0.92;
+
+/// The swing about `joint` that brings `root` within `reach` of `target`, the shortest way and no
+/// further than `most` (rad); none when it is within it already.
+fn carried(joint: Vec3, root: Vec3, target: Vec3, reach: f32, most: f32) -> Quat {
+    let (arm, to) = (root - joint, target - joint);
+    let (short, far) = (arm.length(), to.length());
+    let axis = arm.cross(to).normalize_or_zero();
+    if root.distance(target) <= reach || short * far < f32::EPSILON || axis == Vec3::ZERO {
+        return Quat::IDENTITY;
+    }
+    let between = arm.angle_between(to);
+    let there = (short * short + far * far - reach * reach) / (2.0 * short * far);
+    let swing = between - there.clamp(-1.0, 1.0).acos();
+    Quat::from_axis_angle(axis, swing.clamp(0.0, most))
 }
 
 /// The character-space swings for the root joint and for the middle joint (the latter including
@@ -294,5 +353,20 @@ mod tests {
         let (root_swing, mid_swing) = swings(root, mid, end, target, None).unwrap();
         let new_end = root + root_swing * (mid - root) + mid_swing * (end - mid);
         assert!(new_end.normalize().dot(Vec3::X) > 0.999, "{new_end}");
+    }
+
+    #[test]
+    fn what_a_chain_hangs_from_goes_along_only_when_it_is_short() {
+        let (joint, root) = (Vec3::ZERO, Vec3::new(0.2, 0.0, 0.0));
+        let near = Vec3::new(0.2, 0.0, -0.4);
+        assert_eq!(carried(joint, root, near, 0.5, 0.5), Quat::IDENTITY);
+        // Short by a little: as far as it takes, and there it is within reach.
+        let far = Vec3::new(0.2, 0.0, -0.55);
+        let swung = carried(joint, root, far, 0.5, 0.5) * root;
+        assert!((swung.distance(far) - 0.5).abs() < 1e-4, "{swung}");
+        assert!(swung.z < -0.04 && (swung.length() - 0.2).abs() < 1e-5);
+        // Short by a lot: no further than it may.
+        let swing = carried(joint, root, Vec3::new(0.2, 0.0, -2.0), 0.5, 0.5);
+        assert!((swing.angle_between(Quat::IDENTITY) - 0.5).abs() < 1e-4);
     }
 }
