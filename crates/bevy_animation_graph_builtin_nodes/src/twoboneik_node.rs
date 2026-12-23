@@ -204,7 +204,7 @@ fn solve(
         return;
     };
     let char_of = |pose: &Pose, bone| space.character_transform_of_bone(pose, skeleton, bone);
-    let mut turn = |pose: &mut Pose, bone: BoneId, old: Quat, solved: Quat| {
+    let turn = |pose: &mut Pose, bone: BoneId, old: Quat, solved: Quat| {
         if !pose.paths.contains_key(&bone) {
             pose.add_bone(BonePose::default(), bone);
         }
