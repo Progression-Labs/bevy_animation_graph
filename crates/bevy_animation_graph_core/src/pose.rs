@@ -236,6 +236,28 @@ impl BonePose {
         }
     }
 
+    /// The mean of `parts` by their weights, each channel over the parts that have it: a clip
+    /// that leaves a bone out has no say in it, rather than pulling it toward zero.
+    pub fn weighted_mean(parts: &[(&BonePose, f32)]) -> Self {
+        let turn = |a: Quat, (b, w): (Quat, f32)| linear_add_quaternion(a, b * w);
+        Self {
+            translation: channel(parts, |b| b.translation)
+                .map(|(of, total)| of.into_iter().map(|(t, w)| t * w).sum::<Vec3>() / total),
+            rotation: channel(parts, |b| b.rotation).map(|(of, _)| {
+                of.into_iter()
+                    .fold(Quat::from_array([0.0; 4]), turn)
+                    .normalize()
+            }),
+            scale: channel(parts, |b| b.scale)
+                .map(|(of, total)| of.into_iter().map(|(s, w)| s * w).sum::<Vec3>() / total),
+            weights: channel(parts, |b| b.weights.clone()).and_then(|(of, total)| {
+                of.into_iter()
+                    .map(|(m, w)| m.into_iter().map(|m| m * w / total).collect::<Vec<f32>>())
+                    .reduce(|a, b| a.into_iter().zip(b).map(|(a, b)| a + b).collect())
+            }),
+        }
+    }
+
     pub fn overlay(&self, other: &BonePose) -> Self {
         Self {
             translation: either_or_mix(self.translation, other.translation, |_, b| b),
@@ -244,6 +266,30 @@ impl BonePose {
             weights: either_or_mix(self.weights.clone(), other.weights.clone(), |_, b| b),
         }
     }
+}
+
+/// The least weight a part has in a channel that other parts lack. Those that have it can all be
+/// at weight zero (a blend space standing exactly on the point of a clip without it), and their
+/// mean must be a pose there too, and pass smoothly from one to the next.
+const LEAST_WEIGHT: f32 = 0.01;
+
+/// A channel of the parts that have it, with their weights and what those come to; none when no
+/// part has it.
+fn channel<T>(
+    parts: &[(&BonePose, f32)],
+    get: impl Fn(&BonePose) -> Option<T>,
+) -> Option<(Vec<(T, f32)>, f32)> {
+    let mut of: Vec<(T, f32)> = parts
+        .iter()
+        .filter_map(|(bone, weight)| Some((get(bone)?, *weight)))
+        .collect();
+    if of.len() < parts.len() {
+        for (_, weight) in &mut of {
+            *weight = weight.max(0.0) + LEAST_WEIGHT;
+        }
+    }
+    let total = of.iter().map(|(_, weight)| weight).sum();
+    (!of.is_empty()).then_some((of, total))
 }
 
 /// Vertical slice of an [`GraphClip`]
@@ -301,6 +347,41 @@ impl Pose {
             translation: rm.translation,
             rotation: rm.rotation.normalize(),
         });
+        result
+    }
+
+    /// The mean of `parts` by their weights ([`BonePose::weighted_mean`]), at the first one's time
+    /// and on its skeleton. The weights come to one.
+    pub fn weighted_mean(parts: &[(&Pose, f32)]) -> Self {
+        let Some((first, _)) = parts.first() else {
+            return Pose::default();
+        };
+        let mut result = Pose {
+            timestamp: first.timestamp,
+            skeleton: first.skeleton.clone(),
+            root_motion: parts
+                .iter()
+                .filter_map(|(pose, weight)| Some(pose.root_motion.as_ref()?.scale(*weight)))
+                .reduce(|a, b| a.linear_add(&b))
+                .map(|motion| RootMotionDelta {
+                    rotation: motion.rotation.normalize(),
+                    ..motion
+                }),
+            ..Pose::default()
+        };
+        let empty = BonePose::default();
+        for (pose, _) in parts {
+            for id in pose.paths.keys() {
+                if result.paths.contains_key(id) {
+                    continue;
+                }
+                let of: Vec<_> = parts
+                    .iter()
+                    .map(|(pose, weight)| (pose.get_bone(*id).unwrap_or(&empty), *weight))
+                    .collect();
+                result.add_bone(BonePose::weighted_mean(&of), *id);
+            }
+        }
         result
     }
 
@@ -582,6 +663,50 @@ mod tests {
             Vec3::new(1.0, 2.0, 3.0),
             1e-5
         ));
+    }
+
+    /// A triangle of clips, two of which have a bone (its place and its turn) the third lacks.
+    #[test]
+    fn a_bone_one_clip_lacks_is_where_the_others_have_it_at_every_weight() {
+        let id = BoneId::from_uuid(uuid::Uuid::from_u128(7));
+        let with = |at: Vec3, turn: f32| {
+            let mut pose = Pose::default();
+            pose.add_bone(
+                BonePose {
+                    translation: Some(at),
+                    rotation: Some(Quat::from_rotation_y(turn)),
+                    ..BonePose::default()
+                },
+                id,
+            );
+            pose
+        };
+        let (lacks, a, b) = (
+            Pose::default(),
+            with(Vec3::X, 0.2),
+            with(Vec3::X * 3.0, 0.6),
+        );
+        let bone = |weights: [f32; 3]| {
+            let of = [(&lacks, weights[0]), (&a, weights[1]), (&b, weights[2])];
+            Pose::weighted_mean(&of).get_bone(id).unwrap().clone()
+        };
+        for weights in [[1.0, 0.0, 0.0], [1.0, -6.0e-8, 6.0e-8], [0.5, 0.25, 0.25]] {
+            let bone = bone(weights);
+            let (at, turn) = (bone.translation.unwrap(), bone.rotation.unwrap());
+            assert!(approx_eq_vec3(at, Vec3::X * 2.0, 1e-4), "{weights:?}: {at}");
+            assert!(
+                turn.is_finite() && approx_eq_quat(turn, Quat::from_rotation_y(0.4), 1e-5),
+                "{weights:?}: {turn}"
+            );
+        }
+        // Every clip has it: the weights as they are.
+        let of = [(&a, 0.75), (&b, 0.25), (&a, 0.0)];
+        let at = Pose::weighted_mean(&of)
+            .get_bone(id)
+            .unwrap()
+            .translation
+            .unwrap();
+        assert!(approx_eq_vec3(at, Vec3::X * 1.5, 1e-5), "{at}");
     }
 
     #[test]

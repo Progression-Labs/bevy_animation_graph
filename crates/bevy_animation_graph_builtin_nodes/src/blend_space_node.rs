@@ -6,6 +6,7 @@ use bevy_animation_graph_core::{
     context::{new_context::NodeContext, spec_context::SpecContext},
     edge_data::{DataSpec, events::EventQueue},
     errors::GraphError,
+    pose::Pose,
     utils::delaunay::Triangulation,
 };
 use serde::{Deserialize, Serialize};
@@ -201,12 +202,9 @@ impl NodeLike for BlendSpaceNode {
         // While this is not the mathematically correct way of averaging quaternions,
         // it's fast and in practice provides decent results.
         let out_pose = match self.mode {
-            BlendMode::LinearizedInterpolate => [(&pose_0, f0), (&pose_1, f1), (&pose_2, f2)]
-                .into_iter()
-                .map(|(pose, f)| pose.scalar_mult(f))
-                .reduce(|pose_acc, pose_elem| pose_acc.linear_add(&pose_elem))
-                .unwrap()
-                .normalize_quat(),
+            BlendMode::LinearizedInterpolate => {
+                Pose::weighted_mean(&[(&pose_0, f0), (&pose_1, f1), (&pose_2, f2)])
+            }
         };
 
         ctx.set_time(pose_0.timestamp);
