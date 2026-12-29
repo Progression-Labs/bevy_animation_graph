@@ -23,7 +23,7 @@
 
 use bevy::{
     animation::{
-        AnimationTargetId, VariableCurve, animated_field, animation_curves::AnimatableCurve,
+        AnimationTargetId, VariableCurve, animated_field, animation_curves::BlendableCurve,
     },
     curve::{ConstantCurve, Interval, UnevenSampleAutoCurve},
     prelude::*,
@@ -143,7 +143,7 @@ macro_rules! trs_curve {
                 return None;
             }
             if pts.len() == 1 {
-                return Some(VariableCurve::new(AnimatableCurve::new(
+                return Some(VariableCurve::new(BlendableCurve::new(
                     animated_field!(Transform::$field),
                     ConstantCurve::new(Interval::EVERYWHERE, pts[0]),
                 )));
@@ -151,7 +151,7 @@ macro_rules! trs_curve {
             UnevenSampleAutoCurve::new(times.iter().copied().zip(pts))
                 .ok()
                 .map(|curve| {
-                    VariableCurve::new(AnimatableCurve::new(
+                    VariableCurve::new(BlendableCurve::new(
                         animated_field!(Transform::$field),
                         curve,
                     ))
